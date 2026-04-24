@@ -1,0 +1,8 @@
+torch
+torchvision
+Pillow
+brotli
+tiktoken
+galois
+streamlit
+numpy
