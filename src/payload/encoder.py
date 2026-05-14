@@ -54,6 +54,7 @@ class PayloadEncoder:
         total_packets: int,
         bch_k: int,
         brotli_quality: int,
+        use_delta_zigzag: bool = True,
     ) -> EncodedPacket:
         try:
             bch = galois.BCH(BCH_N, bch_k)
@@ -63,11 +64,18 @@ class PayloadEncoder:
         total_capacity_bits = NUM_TILES * bch_k
         
         chunk_token_ids = list(token_ids)
-        deltas = cls.delta_encode(chunk_token_ids)
-        zigzag_values = [cls.zigzag_encode(delta) + 1 for delta in deltas]
+        
+        if use_delta_zigzag:
+            deltas = cls.delta_encode(chunk_token_ids)
+            zigzag_values = [cls.zigzag_encode(delta) + 1 for delta in deltas]
+            values_to_encode = zigzag_values
+        else:
+            deltas = []
+            zigzag_values = []
+            values_to_encode = chunk_token_ids
         
         stream = bytearray()
-        for value in zigzag_values:
+        for value in values_to_encode:
             stream.extend(cls.encode_varint(value))
         stream.extend(cls.encode_varint(END_MARKER))
         
@@ -113,6 +121,7 @@ class PayloadEncoder:
             compressed_bytes=compressed,
             framed_message_bits=framed_bits,
             bch_encoded_bits=all_bch_bits,
+            use_delta_zigzag=use_delta_zigzag,
         )
 
     @classmethod
@@ -124,6 +133,7 @@ class PayloadEncoder:
         total_bits: int, 
         bch_k: int,
         brotli_quality: int,
+        use_delta_zigzag: bool = True,
     ) -> EncodedPayload:
         encoder = tiktoken.get_encoding(encoding_name)
         original_token_ids = encoder.encode(payload)
@@ -136,6 +146,7 @@ class PayloadEncoder:
             total_packets=1,
             bch_k=bch_k,
             brotli_quality=brotli_quality,
+            use_delta_zigzag=use_delta_zigzag,
         )
         
         return EncodedPayload(
@@ -145,7 +156,66 @@ class PayloadEncoder:
             bch_k=bch_k,
             original_token_ids=original_token_ids,
             packets=[packet],
+            use_delta_zigzag=use_delta_zigzag,
         )
+
+    @classmethod
+    def encode_with_trace(
+        cls,
+        payload: str,
+        *,
+        encoding_name: str,
+        total_bits: int,
+        bch_k: int,
+        brotli_quality: int,
+        use_delta_zigzag: bool = True,
+    ) -> tuple[EncodedPayload, 'EncodingTrace']:
+        """Encode and return both the payload AND a full trace of intermediates."""
+        from .types import EncodingTrace
+        
+        encoder = tiktoken.get_encoding(encoding_name)
+        original_token_ids = encoder.encode(payload)
+        token_texts = [encoder.decode([tid]) for tid in original_token_ids]
+
+        # Run normal encode
+        result = cls.encode(
+            payload, 
+            encoding_name=encoding_name,
+            total_bits=total_bits, 
+            bch_k=bch_k,
+            brotli_quality=brotli_quality,
+            use_delta_zigzag=use_delta_zigzag,
+        )
+        pkt = result.packets[0]
+
+        # Build per-tile BCH bit groups (16 × 64)
+        bch_tiles = [pkt.bch_encoded_bits[i:i+64] for i in range(0, len(pkt.bch_encoded_bits), 64)]
+
+        # Calculate payload_bits_used (before padding)
+        # framed_message = len(compressed).to_bytes(LENGTH_PREFIX_BYTES, "big") + compressed
+        # bits = len(framed_message) * 8
+        payload_bits_used = (len(pkt.compressed_bytes) + LENGTH_PREFIX_BYTES) * 8
+
+        trace = EncodingTrace(
+            input_text=payload,
+            token_ids=original_token_ids,
+            token_texts=token_texts,
+            deltas=pkt.deltas,
+            zigzag_values=pkt.zigzag_values,
+            varint_bytes=pkt.serialized_bytes,
+            varint_byte_count=len(pkt.serialized_bytes),
+            compressed_bytes=pkt.compressed_bytes,
+            compression_ratio=len(pkt.serialized_bytes) / max(len(pkt.compressed_bytes), 1),
+            framed_message_bits=pkt.framed_message_bits,
+            payload_bits_used=payload_bits_used,
+            capacity_bits=NUM_TILES * bch_k,
+            bch_k=bch_k,
+            bch_t=pkt.bch_t,
+            bch_tiles=bch_tiles,
+            final_bits=pkt.bch_encoded_bits,
+            use_delta_zigzag=use_delta_zigzag,
+        )
+        return result, trace
 
 # For backward compatibility during refactoring
 encode_payload = PayloadEncoder.encode

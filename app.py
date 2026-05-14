@@ -6,6 +6,7 @@ import torchvision.transforms as T
 from PIL import Image
 import streamlit as st
 import numpy as np
+import pandas as pd
 
 from src.models import DINOv2TileEmbedder
 from src.steganography import StegoSpreadSpectrumDINO
@@ -114,6 +115,7 @@ total_payload_bits = payload_bits_per_tile * NUM_TILES
 epsilon = st.sidebar.slider("Epsilon (max perturbation)", 0.01, 0.30, 0.15, 0.01)
 margin  = st.sidebar.slider("Margin (cosine target)",     0.05, 0.50, 0.15, 0.01)
 brotli_q = st.sidebar.slider("Brotli compression quality", 0, 11, 11)
+use_delta_zigzag = st.sidebar.checkbox("Enable Delta/ZigZag Encoding", value=True)
 qualities_str = st.sidebar.text_input("EOT JPEG qualities (comma-sep)", "50,70,90")
 try:
     eot_qualities = [int(q.strip()) for q in qualities_str.split(",")]
@@ -150,6 +152,7 @@ if secret_text:
             total_bits=1024,
             bch_k=bch_k,
             brotli_quality=brotli_q,
+            use_delta_zigzag=use_delta_zigzag,
         )
         # Length-prefixed framed message bits
         used_bits = len(preview_enc.packets[0].framed_message_bits)
@@ -185,25 +188,84 @@ if uploaded_file and secret_text:
     if st.button("🚀 Run Tile-Based DINOv2 Steganography"):
 
         # ── Step 1: Encode payload into a flat bit stream ──────────────────
-        st.subheader("Step 1 — Payload encoding")
-        with st.expander("Encoding details", expanded=True):
-            try:
-                encoded = PayloadEncoder.encode(
-                    secret_text,
-                    encoding_name="cl100k_base",
-                    total_bits=1024,
-                    bch_k=bch_k,
-                    brotli_quality=brotli_q,
-                )
-                all_bits = encoded.packets[0].bch_encoded_bits
-                bit_tensor = torch.tensor(all_bits, dtype=torch.float32, device=device)
+        st.subheader("Step 1 — Payload Encoding (Text → 1024 bits)")
 
-                st.write(f"**Tokens encoded:** {len(encoded.original_token_ids)}")
-                st.write(f"**Total bits (BCH encoded):** {len(all_bits)}")
-                st.write(f"**BCH Parameters:** n=63, k={bch_k}, t={bch_t}")
-            except Exception as e:
-                st.error(f"Encoding error: {e}")
-                st.stop()
+        try:
+            encoded, trace = PayloadEncoder.encode_with_trace(
+                secret_text,
+                encoding_name="cl100k_base",
+                total_bits=1024,
+                bch_k=bch_k,
+                brotli_quality=brotli_q,
+                use_delta_zigzag=use_delta_zigzag,
+            )
+            all_bits = encoded.packets[0].bch_encoded_bits
+            bit_tensor = torch.tensor(all_bits, dtype=torch.float32, device=device)
+
+            # ── Step 1.1: Tokenization ──
+            with st.expander("① Tokenization — Text → Token IDs", expanded=True):
+                st.markdown("The input text is split into sub-word tokens using the `cl100k_base` BPE tokenizer.")
+                df_tok = pd.DataFrame({
+                    "Index": range(len(trace.token_ids)),
+                    "Token Text": trace.token_texts,
+                    "Token ID": trace.token_ids,
+                })
+                st.dataframe(df_tok, use_container_width=True, hide_index=True)
+                st.caption(f"Total tokens: {len(trace.token_ids)}")
+
+            # ── Step 1.2: Delta Encoding ──
+            if use_delta_zigzag:
+                with st.expander("② Delta Encoding — Token IDs → Deltas"):
+                    st.markdown(r"Stores differences: $d_i = t_i - t_{i-1}$, with $d_0 = t_0$.")
+                    df_delta = pd.DataFrame({
+                        "Index": range(len(trace.deltas)),
+                        "Token ID (tᵢ)": trace.token_ids,
+                        "Delta (dᵢ)": trace.deltas,
+                    })
+                    st.dataframe(df_delta, use_container_width=True, hide_index=True)
+
+                # ── Step 1.3: ZigZag Encoding ──
+                with st.expander("③ ZigZag Encoding — Signed Deltas → Unsigned"):
+                    st.markdown(r"Maps signed deltas to unsigned: $z = 2d$ if $d \geq 0$, else $z = 2|d| - 1$. Then +1 offset.")
+                    df_zz = pd.DataFrame({
+                        "Index": range(len(trace.zigzag_values)),
+                        "Delta": trace.deltas,
+                        "ZigZag Value": trace.zigzag_values,
+                    })
+                    st.dataframe(df_zz, use_container_width=True, hide_index=True)
+            else:
+                st.info("ℹ️ Delta and ZigZag encoding skipped.")
+
+            # ── Step 1.4: Varint Encoding ──
+            with st.expander("④ Varint Encoding — Integers → Variable-Length Bytes"):
+                st.markdown("Each zigzag value is encoded using variable-length integers (small values = fewer bytes).")
+                st.code(trace.varint_bytes.hex(), language="text")
+                st.metric("Varint stream size", f"{trace.varint_byte_count} bytes")
+
+            # ── Step 1.5: Brotli Compression ──
+            with st.expander("⑤ Brotli Compression"):
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    st.metric("Before compression", f"{trace.varint_byte_count} bytes")
+                with col2:
+                    st.metric("After compression", f"{len(trace.compressed_bytes)} bytes")
+                with col3:
+                    st.metric("Compression ratio", f"{trace.compression_ratio:.2f}×")
+                st.code(trace.compressed_bytes.hex(), language="text")
+
+            # ── Step 1.6: BCH ECC ──
+            with st.expander("⑥ BCH(63, k) Error Correction → 1024 bits"):
+                st.markdown(f"**BCH Parameters:** n=63, k={trace.bch_k}, t={trace.bch_t}")
+                st.markdown(f"Payload bits used: **{trace.payload_bits_used}** / {trace.capacity_bits} capacity bits")
+                st.markdown("Each of the 16 tiles gets a 63-bit BCH codeword + 1 padding bit = **64 bits/tile**:")
+                for t_idx, tile_bits in enumerate(trace.bch_tiles):
+                    bit_str = ''.join(str(b) for b in tile_bits)
+                    st.text(f"Tile {t_idx+1:2d}: {bit_str[:63]} | {bit_str[63]}")
+                st.metric("Total encoded bits", f"{len(trace.final_bits)}")
+
+        except Exception as e:
+            st.error(f"Encoding error: {e}")
+            st.stop()
 
         # ── Step 2: Tile-based embedding ───────────────────────────────────
         st.subheader("Step 2 — Tile-based LSS optimisation")
@@ -284,10 +346,10 @@ if uploaded_file and secret_text:
             )
 
         # ── Step 3: Robustness extraction ──────────────────────────────────
-        st.subheader("Step 3 — Robustness & extraction")
+        st.subheader("Step 3 — Robustness & Extraction")
 
-        for q in [100, 90, 75, 50]:
-            with st.expander(f"JPEG quality {q}", expanded=(q == 90)):
+        for q in [100, 90, 75, 70, 60, 50]:
+            with st.expander(f"JPEG quality {q}", expanded=(q in [90, 70, 60])):
                 comp  = compress_jpeg(stego_tensor, quality=q)
                 ext   = stego_algo.extract_bits(embedder, comp)
 
@@ -314,8 +376,46 @@ if uploaded_file and secret_text:
                         ext.tolist(),
                         encoding_name="cl100k_base",
                         bch_k=bch_k,
+                        use_delta_zigzag=use_delta_zigzag,
                     )
                     st.success("**ECC (BCH):** ✅ SUCCESS")
                     st.info(f"**Decoded:** {decoded_text}")
                 except Exception as e:
                     st.error(f"**ECC (BCH):** ❌ FAILED — {e}")
+
+                # Always show the trace to help diagnose where it failed
+                with st.expander(f"🔍 Decoding Pipeline Trace (Q={q})"):
+                    trace_d = PayloadDecoder.decode_with_trace(ext.tolist(), encoding_name="cl100k_base", bch_k=bch_k, use_delta_zigzag=use_delta_zigzag)
+                    
+                    if trace_d.error_message:
+                        st.error(f"**Decoding failed at stage:** {trace_d.failed_stage}")
+                        st.error(f"**Error:** {trace_d.error_message}")
+                    
+                    st.markdown("**① BCH Decode** — 16 tiles × 63-bit codewords → message bits")
+                    if trace_d.bch_decoded_msg_bits:
+                        st.markdown(f"Total message bits recovered: **{len(trace_d.bch_decoded_msg_bits)}**")
+                    else:
+                        st.warning("BCH decoding did not complete or failed at the start.")
+                    
+                    if trace_d.compressed_bytes:
+                        st.markdown("**② Brotli Decompress**")
+                        st.code(trace_d.compressed_bytes.hex(), language="text")
+                        if trace_d.decompressed_bytes:
+                            st.success("Decompression successful!")
+                            st.code(trace_d.decompressed_bytes.hex(), language="text")
+                    
+                    if trace_d.varint_values:
+                        st.markdown("**③ Varint Decode** → ZigZag values" if use_delta_zigzag else "**③ Varint Decode** → Token IDs")
+                        st.write(trace_d.varint_values)
+                    
+                    if use_delta_zigzag and trace_d.zigzag_decoded:
+                        st.markdown("**④ ZigZag Decode** → Signed deltas")
+                        st.write(trace_d.zigzag_decoded)
+                    
+                    if use_delta_zigzag and trace_d.delta_decoded:
+                        st.markdown("**⑤ Delta Decode** → Token IDs")
+                        st.write(trace_d.delta_decoded)
+                    
+                    if trace_d.recovered_text:
+                        st.markdown("**⑥ Detokenize** → Text")
+                        st.success(trace_d.recovered_text)
